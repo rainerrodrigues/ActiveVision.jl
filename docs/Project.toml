@@ -1,0 +1,9 @@
+[deps]
+ActiveVision = "7c1f3a52-9b8e-4d0a-a6f1-3e5d2c8b9a41"
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+
+[sources]
+ActiveVision = {path = ".."}
+
+[compat]
+Documenter = "1"

@@ -1,0 +1,56 @@
+name = "ActiveVision"
+uuid = "7c1f3a52-9b8e-4d0a-a6f1-3e5d2c8b9a41"
+version = "0.1.0"
+authors = ["Rainer Rodrigues"]
+
+[deps]
+ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
+ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Optimisers = "3bd65402-5787-11e9-1adc-39752487f4e2"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+RigidBodyDynamics = "366cf18f-59d5-5db9-a4de-86a9f6786172"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+Zygote = "e88e6eb3-aa80-5325-afca-941959d7151f"
+
+[weakdeps]
+KaosCleaner = "33cd8d56-0019-45b6-a585-d49e6d89a734"
+SpatialRender = "5111cc20-c906-4bb2-bdae-df40a8aed9d2"
+
+[extensions]
+ActiveVisionKaosCleanerExt = "KaosCleaner"
+ActiveVisionSpatialRenderExt = "SpatialRender"
+
+[compat]
+Aqua = "0.8"
+IntervalArithmetic = "1"
+ChainRulesCore = "1.20"
+ForwardDiff = "0.10, 1"
+KaosCleaner = "0.7"
+LinearAlgebra = "1"
+Optimisers = "0.3, 0.4"
+PrecompileTools = "1"
+Printf = "1"
+Random = "1"
+RigidBodyDynamics = "2.5"
+SpatialRender = "0.1.2"
+StaticArrays = "1.9"
+Statistics = "1"
+Test = "1"
+VeriJul = "0.2"
+Zygote = "0.7"
+julia = "1.12"
+
+[extras]
+Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+IntervalArithmetic = "d1acc4aa-44c8-5952-acd4-ba5d80a2a253"
+KaosCleaner = "33cd8d56-0019-45b6-a585-d49e6d89a734"
+SpatialRender = "5111cc20-c906-4bb2-bdae-df40a8aed9d2"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+VeriJul = "a90675a2-a9ae-420a-b66a-bece10430f60"
+
+[targets]
+test = ["Aqua", "IntervalArithmetic", "KaosCleaner", "SpatialRender", "Test", "VeriJul"]
