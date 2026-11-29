@@ -72,17 +72,41 @@ off against board position and focal length. More boards, more depth
 variation, or a known target close the gap. `observability` reports the
 weakest direction.
 
-Measured cost:
+## Performance
 
-| operation | time |
-|---|---|
-| `OnlineCalibrator` frame (21 parameters, 40 keyframes) | 7 ms |
-| `next_best_view` (40 candidates) | 26 ms |
-| `gaze_step` | 10 µs |
-| `mpc_step!` (horizon 8) | 2 ms |
+Both calibrators linearise analytically: the chain rule through the projection,
+the SE(3) right perturbations and RigidBodyDynamics' base-frame spatial
+Jacobian, assembled into preallocated buffers. The tests check every analytic
+Jacobian against ForwardDiff and hold the hot paths to allocation budgets.
+`benchmark/benchmarks.jl` (BenchmarkTools) measures the times below, which are
+medians on one laptop core:
 
+| operation | time | memory |
+|---|---|---|
+| `OnlineCalibrator` frame (21 parameters, 40 keyframes) | 0.64 ms | 71 KiB |
+| `next_best_view` (40 candidates) | 1.1 ms | 2 MiB |
+| `OnlineHandEyeCalibrator` frame (window of 10) | 45 µs | 11 KiB |
+| `mpc_step!` (horizon 8) | 105 µs | 183 KiB |
+| `gaze_step` | 5 µs | 7 KiB |
+| `forward_kinematics` | 0.4 µs | 0.2 KiB |
+
+The analytic rewrite made the rig calibrator 10× faster with 230× less
+memory, next-best-view 8× faster, and the hand-eye calibrator 3.6× faster.
 The first call is precompiled: about 0.2 s to the first calibration and control
-step, down from 39 s.
+step.
+
+```bash
+julia --project=benchmark benchmark/benchmarks.jl
+```
+
+## Saving and deploying a calibration
+
+```julia
+save_calibration("head.toml", cal)              # mounts, intrinsics, distortion, target, time offset, joint offsets
+c = load_calibration("head.toml")               # (; state, cameras, joint_names, camera_names)
+write_camera_info("head_cam.yaml", c.cameras[1]; camera_name="head_cam")   # ROS camera_info_manager format
+cm = read_camera_info("head_cam.yaml")
+```
 
 ## Gauge freedoms
 
@@ -114,12 +138,14 @@ keyframes instead and re-linearises them every step.
 | `src/calibration_full.jl` | `OnlineCalibrator`, `observability`, `next_best_view` |
 | `src/gaze_control.jl` | `GazeController`, `gaze_step`, occluders, `safe_command` |
 | `src/gaze_advanced.jl` | `TargetTracker`, `track_step`, `GazeMPC`, `PTZController` |
+| `src/io.jl` | `save_calibration` / `load_calibration` (TOML), ROS `camera_info` YAML |
 | `src/perception.jl` | `MotionKeypointFilter`, `triangulate`, `detect_color_blobs` |
 | `src/preprocessing.jl` | `HampelFilter`, `EncoderFilter`, `KeypointFilter` |
 | `src/simulation.jl` | plants, `simulate_calibration`, `simulate_rig_calibration` |
 | `ext/` | KaosCleaner (`clean_sensor_log`); SpatialRender (rendering, `replay_bag`, image-space loop) |
 | `test/` | about 67k checks: AD vs finite differences, convergence, observability, controllers, extensions, verification, Aqua |
 | `docs/` | Documenter site: guides plus API |
+| `benchmark/` | BenchmarkTools suite of the real-time paths |
 
 ## Tests, docs, CI
 
@@ -150,8 +176,10 @@ context is available. The workflow also builds and deploys the docs.
 
 ## Limitations
 
-* The time offset enters to first order (`q + t_d·q̇`). For delays of tens of
-  milliseconds during fast motion, this leaves about 0.1 px of model error.
+* The time offset is modelled to second order (`q + t_d q̇ + ½t_d² q̈`) when
+  joint accelerations are passed to `update!` (`qddot=`); otherwise to first
+  order, which leaves about 0.1 px of model error for delays of tens of
+  milliseconds during fast motion.
 * Occlusion avoidance is local. An obstacle exactly on the line of sight's
   symmetry axis can stall it.
 * The image-space loop uses coloured-dot detection as a stand-in for a

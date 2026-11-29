@@ -137,6 +137,48 @@ function GazeMPC(ctrl::GazeController; horizon::Integer=10, λ_acc=0.05, iters::
     GazeMPC(ctrl, Int(horizon), Float64(λ_acc), Int(iters), zeros(num_dofs(ctrl.chain), Int(horizon)))
 end
 
+# Stage residual of the MPC at joint angles q: image error, limit violation and
+# occlusion terms (velocity/acceleration terms are linear and added separately).
+function _mpc_stage(q::AbstractVector, c::GazeController, P, u★)
+    T_bc = forward_kinematics(c.chain, q) * c.X
+    return vcat(_gaze_error(T_bc, c.K.fx, c.K.fy, c.K.cx, c.K.cy, P, u★),
+                sqrt(c.λ_lim) .* _limit_violation(q, c.limits, c.limit_margin), _occlusion_residuals(T_bc, c, P))
+end
+
+# Residuals and Jacobian of the whole horizon w.r.t. the stacked increments.
+# qₖ = q₀ + Σ_{j≤k} Δqⱼ, so stage k depends on Δq₁…Δqₖ through the same n-wide
+# stage Jacobian Gₖ: the full Jacobian is block lower-triangular and is built
+# from H small forward-mode Jacobians instead of one (n·H)-wide one.
+function _mpc_system(mpc::GazeMPC, q0::Vector{Float64}, Ps, u★, Δprev::Vector{Float64})
+    c = mpc.ctrl; n = length(q0); H = mpc.horizon
+    sv = sqrt(c.λ_vel); sa = sqrt(mpc.λ_acc)
+    ms = length(_mpc_stage(q0, c, Ps[1], u★))
+    rows = ms + 2n
+    r = zeros(rows * H); J = zeros(rows * H, n * H)
+    q = copy(q0)
+    for k in 1:H
+        Δ = view(mpc.U, :, k)
+        q .+= Δ
+        o = (k - 1) * rows
+        f = qq -> _mpc_stage(qq, c, Ps[k], u★)
+        r[o+1:o+ms] = f(q)
+        G = ForwardDiff.jacobian(f, q)
+        for j in 1:k
+            J[o+1:o+ms, (j-1)*n+1:j*n] = G
+        end
+        Δlast = k == 1 ? Δprev : view(mpc.U, :, k - 1)
+        for i in 1:n
+            r[o+ms+i] = sv * Δ[i]
+            J[o+ms+i, (k-1)*n+i] = sv
+            r[o+ms+n+i] = sa * (Δ[i] - Δlast[i])
+            J[o+ms+n+i, (k-1)*n+i] = sa
+            k > 1 && (J[o+ms+n+i, (k-2)*n+i] = -sa)
+        end
+    end
+    return r, J
+end
+
+# Reference (dense AD over all increments); kept for the tests.
 function _mpc_residuals(u::AbstractVector, mpc::GazeMPC, q0, Ps, u★, Δprev)
     c = mpc.ctrl; n = length(q0); H = mpc.horizon
     U = reshape(u, n, H)
@@ -146,12 +188,9 @@ function _mpc_residuals(u::AbstractVector, mpc::GazeMPC, q0, Ps, u★, Δprev)
     for k in 1:H
         Δ = U[:, k]
         q = q .+ Δ
-        T_bc = forward_kinematics(c.chain, q) * c.X
-        append!(r, _gaze_error(T_bc, c.K.fx, c.K.fy, c.K.cx, c.K.cy, Ps[k], u★))
+        append!(r, _mpc_stage(q, c, Ps[k], u★))
         append!(r, sqrt(c.λ_vel) .* Δ)
         append!(r, sqrt(mpc.λ_acc) .* (Δ .- Δlast))
-        append!(r, sqrt(c.λ_lim) .* _limit_violation(q, c.limits, c.limit_margin))
-        append!(r, _occlusion_residuals(T_bc, c, Ps[k]))
         Δlast = Δ
     end
     return r
@@ -188,12 +227,10 @@ function mpc_step!(mpc::GazeMPC, q::AbstractVector, target; u★::AbstractVector
     mpc.U = hcat(mpc.U[:, 2:end], mpc.U[:, end:end])
     _mpc_project!(mpc.U, qf, c.limits, c.dt)
     for _ in 1:mpc.iters
-        u = vec(mpc.U)
-        r = _mpc_residuals(u, mpc, qf, Ps, u★, Δprev)
-        J = ForwardDiff.jacobian(x -> _mpc_residuals(x, mpc, qf, Ps, u★, Δprev), u)
+        r, J = _mpc_system(mpc, qf, Ps, u★, Δprev)
         δ = -((J' * J + 1e-6I) \ (J' * r))
         all(isfinite, δ) || break
-        mpc.U = reshape(u .+ δ, size(mpc.U))
+        mpc.U .+= reshape(δ, size(mpc.U))
         _mpc_project!(mpc.U, qf, c.limits, c.dt)
     end
     return safe_command(qf .+ mpc.U[:, 1], qf, c.limits, c.dt)

@@ -8,9 +8,10 @@
 """
     KinematicChain(mechanism, base, tip; tip_frame=default_frame(tip), jacobian=:analytic)
 
-A differentiable kinematic chain from body `base` to body `tip` (bodies or body
-names) of a RigidBodyDynamics `Mechanism`. `tip_frame` may be any frame fixed to
-`tip` (e.g. one added with `add_frame!`).
+A differentiable kinematic chain from body `base` to body `tip` of a
+RigidBodyDynamics `Mechanism`. Bodies can be given by name, and a name that is
+not a body may be any frame fixed to a body (e.g. a merged URDF link). `tip_frame`
+may be any frame fixed to `tip` (e.g. one added with `add_frame!`).
 
 `jacobian` picks how the reverse-mode rule gets ∂T/∂q:
 
@@ -20,7 +21,7 @@ names) of a RigidBodyDynamics `Mechanism`. `tip_frame` may be any frame fixed to
 * `:forwarddiff` — forward-mode AD through RigidBodyDynamics. Works for any
   joint type; for the < 15 joints of a neck or an arm it is sub-millisecond.
 """
-struct KinematicChain{M, F}
+struct KinematicChain{M, F, S <: MechanismState{Float64}}
     mechanism::Mechanism{M}
     base::RigidBody{M}
     tip::RigidBody{M}
@@ -30,15 +31,17 @@ struct KinematicChain{M, F}
     cache::StateCache
     jacobian::Symbol
     lock::ReentrantLock
+    jac::GeometricJacobian{Matrix{Float64}}   # buffer: tip-relative-to-base twist Jacobian, in the base frame
+    state64::S                                # concretely typed Float64 state (fast path)
 end
 
 function KinematicChain(mechanism::Mechanism, base, tip;
                         tip_frame=nothing, jacobian::Symbol=:analytic)
     jacobian in (:analytic, :forwarddiff) ||
         throw(ArgumentError("jacobian must be :analytic or :forwarddiff, got :$jacobian"))
-    b = base isa RigidBody ? base : findbody(mechanism, String(base))
-    t = tip isa RigidBody ? tip : findbody(mechanism, String(tip))
-    tf = tip_frame === nothing ? default_frame(t) : tip_frame
+    b, _ = base isa RigidBody ? (base, default_frame(base)) : _find_body_or_frame(mechanism, String(base))
+    t, tnamed = tip isa RigidBody ? (tip, default_frame(tip)) : _find_body_or_frame(mechanism, String(tip))
+    tf = tip_frame === nothing ? tnamed : tip_frame
     body_fixed_frame_to_body(mechanism, tf) == t ||
         throw(ArgumentError("tip_frame must be attached to body $(t)"))
     if jacobian === :analytic && !all(_qdot_is_v, tree_joints(mechanism))
@@ -46,19 +49,34 @@ function KinematicChain(mechanism::Mechanism, base, tip;
         jacobian = :forwarddiff
     end
     p = RigidBodyDynamics.path(mechanism, b, t)
+    nv = num_velocities(mechanism)
+    jac = GeometricJacobian(default_frame(t), default_frame(b), default_frame(b), zeros(3, nv), zeros(3, nv))
     return KinematicChain(mechanism, b, t, default_frame(b), tf, p,
-                          StateCache(mechanism), jacobian, ReentrantLock())
+                          StateCache(mechanism), jacobian, ReentrantLock(), jac, MechanismState{Float64}(mechanism))
 end
 
 _qdot_is_v(j::Joint) = joint_type(j) isa Union{Revolute, Prismatic, Fixed}
 
+# A body by name, or else the body carrying a frame of that name (e.g. a URDF
+# link merged into its parent by `remove_fixed_tree_joints`). Returns (body, frame).
+function _find_body_or_frame(mechanism::Mechanism, name::String)
+    for b in bodies(mechanism)
+        string(b) == name && return b, default_frame(b)
+    end
+    for b in bodies(mechanism), tf in RigidBodyDynamics.frame_definitions(b)
+        string(tf.from) == name && return b, tf.from
+    end
+    throw(ArgumentError("no body or frame named \"$name\" in the mechanism"))
+end
+
 """
     KinematicChain(urdf_path, base_name, tip_name; kwargs...)
 
-Load a URDF and build the chain between two links.
+Load a URDF and build the chain between two links. Fixed joints are kept, so
+every link (including camera links on fixed mounts) can be named.
 """
 KinematicChain(urdf::AbstractString, base, tip; floating::Bool=false, kwargs...) =
-    KinematicChain(parse_urdf(urdf; floating), base, tip; kwargs...)
+    KinematicChain(parse_urdf(urdf; floating, remove_fixed_tree_joints=false), base, tip; kwargs...)
 
 "Number of configuration coordinates (joint angles) of the chain."
 num_dofs(chain::KinematicChain) = num_positions(chain.mechanism)
@@ -73,13 +91,45 @@ Homogeneous transform `T_base^tip(q)` mapping tip-frame coordinates to base-fram
 coordinates. Pure from the caller's perspective, safe to call from several
 tasks, and differentiable with Zygote (custom `rrule`) and ForwardDiff.
 """
-function forward_kinematics(chain::KinematicChain, q::AbstractVector)
+function forward_kinematics(chain::KinematicChain{M}, q::AbstractVector) where {M}
     length(q) == num_dofs(chain) ||
         throw(DimensionMismatch("q has length $(length(q)), chain has $(num_dofs(chain)) dofs"))
-    lock(chain.lock) do
-        state = chain.cache[eltype(q)]
+    # explicit lock/unlock: a `lock(f, l)` do-block allocates a closure per call
+    lock(chain.lock)
+    try
+        state = eltype(q) === Float64 ? chain.state64 : chain.cache[eltype(q)]
         set_configuration!(state, q)
-        return relative_transform(state, chain.tip_frame, chain.base_frame).mat
+        # StateCache returns an abstractly typed state: assert the result type so
+        # callers stay type-stable (and allocation-free downstream)
+        T = promote_type(eltype(q), M)
+        return relative_transform(state, chain.tip_frame, chain.base_frame).mat::SMatrix{4, 4, T, 16}
+    finally
+        unlock(chain.lock)
+    end
+end
+
+"""
+    fk_spatial_jacobian!(J, chain, q) -> T
+
+Write the spatial Jacobian of the tip relative to the base, expressed in the
+base frame, into the 6×n matrix `J` (rows `[v; ω]`), so that
+`∂T/∂qᵢ = ξ̂ᵢ T` with `ξᵢ = J[:, i]`, and return `T = forward_kinematics(chain, q)`.
+Allocation-free; requires q̇ = v joints (revolute, prismatic, fixed).
+"""
+function fk_spatial_jacobian!(J::AbstractMatrix{Float64}, chain::KinematicChain, q::AbstractVector{<:Real})
+    size(J) == (6, num_velocities(chain.mechanism)) || throw(DimensionMismatch("J must be 6×$(num_velocities(chain.mechanism))"))
+    lock(chain.lock)
+    try
+        state = chain.state64
+        set_configuration!(state, q)
+        geometric_jacobian!(chain.jac, state, chain.path)
+        @inbounds for i in axes(J, 2), k in 1:3
+            J[k, i] = chain.jac.linear[k, i]
+            J[k + 3, i] = chain.jac.angular[k, i]
+        end
+        return relative_transform(state, chain.tip_frame, chain.base_frame).mat::SMatrix{4, 4, Float64, 16}
+    finally
+        unlock(chain.lock)
     end
 end
 
@@ -98,28 +148,18 @@ fk_jacobian_forwarddiff(chain::KinematicChain, q::AbstractVector) =
 """
     fk_jacobian_analytic(chain, q) -> Matrix (16 × n)
 
-`∂T/∂qᵢ = (W⁻¹ ξ̂ᵢ W) T`, with `ξᵢ` the i-th column of RigidBodyDynamics'
-geometric Jacobian of tip relative to base (expressed in the root frame) and
-`W` the base-to-root transform.
+`∂T/∂qᵢ = ξ̂ᵢ T`, with `ξᵢ` the base-frame spatial Jacobian column from
+[`fk_spatial_jacobian!`](@ref).
 """
 function fk_jacobian_analytic(chain::KinematicChain, q::AbstractVector)
-    qf = float.(q)
-    lock(chain.lock) do
-        state = chain.cache[eltype(qf)]
-        set_configuration!(state, qf)
-        J = geometric_jacobian(state, chain.path)
-        W = relative_transform(state, chain.base_frame, root_frame(chain.mechanism)).mat
-        T = relative_transform(state, chain.tip_frame, chain.base_frame).mat
-        Winv = inv_se3(W)
-        n = num_velocities(chain.mechanism)
-        out = Matrix{eltype(T)}(undef, 16, n)
-        for i in 1:n
-            ξ = SVector(J.linear[1, i], J.linear[2, i], J.linear[3, i],
-                        J.angular[1, i], J.angular[2, i], J.angular[3, i])
-            out[:, i] = vec(Winv * hat_se3(ξ) * W * T)
-        end
-        return out
+    n = num_velocities(chain.mechanism)
+    Js = Matrix{Float64}(undef, 6, n)
+    T = fk_spatial_jacobian!(Js, chain, float.(q))
+    out = Matrix{Float64}(undef, 16, n)
+    for i in 1:n
+        out[:, i] = vec(hat_se3(SVector{6}(view(Js, :, i))) * T)
     end
+    return out
 end
 
 function ChainRulesCore.rrule(::typeof(forward_kinematics), chain::KinematicChain, q::AbstractVector)

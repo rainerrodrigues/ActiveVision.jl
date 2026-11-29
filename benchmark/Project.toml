@@ -1,0 +1,7 @@
+[deps]
+ActiveVision = "7c1f3a52-9b8e-4d0a-a6f1-3e5d2c8b9a41"
+BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+
+[sources]
+ActiveVision = {path = ".."}

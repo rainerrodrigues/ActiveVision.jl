@@ -183,7 +183,6 @@ end
 handeye_transform(cal::OnlineHandEyeCalibrator) = exp_se3(cal.ξ)
 
 _has_prior(cal::OnlineHandEyeCalibrator) = cal.marginalize && any(!iszero, cal.H_prior)
-_prior_sqrt(cal::OnlineHandEyeCalibrator) = cholesky(Symmetric(Matrix(cal.H_prior) + 1e-9I)).U
 
 """
     window_loss(ξ, cal)
@@ -197,7 +196,7 @@ function window_loss(ξ::AbstractVector, cal::OnlineHandEyeCalibrator)
         sum(map(f -> reprojection_loss(ξ, f.T_bh, cal.K, cal.landmarks, f.u_obs; δ=cal.huber_δ,
                                        weights=f.weights), cal.frames))
     if _has_prior(cal)
-        L = SMatrix{6, 6}(_prior_sqrt(cal))
+        L = SMatrix{6, 6, Float64}(_prior_chol(cal))
         c += sum(abs2, L * se3_minus(exp_se3(ξ), cal.X_prior)) / 2
     end
     return c
@@ -248,64 +247,80 @@ function _adam_step!(cal::OnlineHandEyeCalibrator)
     return cal
 end
 
-# Stacked pixel residuals of `frames` at X · exp(δ^) (visible, inlier landmarks only).
-function _pixel_residuals(δ::AbstractVector, X::AbstractMatrix, cal::OnlineHandEyeCalibrator, frames)
-    Xδ = X * exp_se3(δ)
-    r = eltype(Xδ)[]
+# ---- analytic Gauss–Newton machinery (allocation-free, static 6×6 systems) ----
+
+# Jacobian of the pinhole projection w.r.t. the camera-frame point (zero
+# depth derivative where `project` clamps the depth).
+@inline function _pinhole_jacobian(K::CameraIntrinsics, p::SVector{3})
+    clamped = p[3] <= MIN_DEPTH
+    iz = 1 / max(p[3], MIN_DEPTH)
+    return SMatrix{2, 3}(K.fx * iz, 0.0, 0.0, K.fy * iz,
+                         clamped ? 0.0 : -K.fx * p[1] * iz^2, clamped ? 0.0 : -K.fy * p[2] * iz^2)
+end
+
+# ∂p/∂δ of the camera-frame point p when the camera pose is perturbed on the
+# right, T_bc ← T_bc · exp(δ^):  p ← exp(-δ^) p ≈ p - ρ + p^ φ.
+@inline _dp_dδ(p::SVector{3}) = hcat(-SMatrix{3, 3}(1.0I), hat3(p))
+
+# Huber/IRLS normal equations (H, g, cost, nobs) of `frames` at X.
+function _pixel_system(cal::OnlineHandEyeCalibrator, X::SMatrix{4, 4, Float64}, frames)
+    H = zeros(SMatrix{6, 6, Float64, 36}); g = zeros(SVector{6, Float64})
+    cost = 0.0; nobs = 0
     for f in frames
-        Tcb = inv_se3(f.T_bh * Xδ)
-        for i in eachindex(cal.landmarks)
+        Tcb = inv_se3(f.T_bh * X)
+        @inbounds for i in eachindex(cal.landmarks)
             f.weights[i] > 0 || continue
-            e = project(cal.K, transform_point(Tcb, cal.landmarks[i])) - f.u_obs[i]
-            push!(r, e[1], e[2])
+            p = transform_point(Tcb, cal.landmarks[i])
+            e = project(cal.K, p) - f.u_obs[i]
+            r2 = dot(e, e)
+            w = huber_weight(sqrt(r2), cal.huber_δ)
+            J = _pinhole_jacobian(cal.K, p) * _dp_dδ(p)
+            H += w * (J' * J); g += w * (J' * e)
+            cost += huber(r2, cal.huber_δ); nobs += 1
         end
     end
-    return r
+    return H, g, cost, nobs
 end
 
-# Pixel residuals of the window followed by the 6 prior residuals (if any).
-function _all_residuals(δ::AbstractVector, X::AbstractMatrix, cal::OnlineHandEyeCalibrator, L)
-    rp = _pixel_residuals(δ, X, cal, cal.frames)
-    L === nothing && return rp
-    return vcat(rp, L * se3_minus(X * exp_se3(δ), cal.X_prior))
-end
-
-_irls_weights(r, npix, δ) =
-    [k <= npix ? huber_weight(hypot(r[k], r[isodd(k) ? k + 1 : k - 1]), δ) : 1.0 for k in eachindex(r)]
-
-function _robust_cost(r::AbstractVector, npix::Integer, δ)
-    c = 0.0
-    @inbounds for k in 1:2:npix
-        c += huber(r[k]^2 + r[k + 1]^2, δ)
+function _pixel_cost(cal::OnlineHandEyeCalibrator, X::SMatrix{4, 4, Float64}, frames)
+    cost = 0.0
+    for f in frames
+        Tcb = inv_se3(f.T_bh * X)
+        @inbounds for i in eachindex(cal.landmarks)
+            f.weights[i] > 0 || continue
+            cost += huber(sum(abs2, project(cal.K, transform_point(Tcb, cal.landmarks[i])) - f.u_obs[i]), cal.huber_δ)
+        end
     end
-    @inbounds for k in npix+1:length(r)
-        c += r[k]^2 / 2
-    end
-    return c
+    return cost
 end
 
-# Linearised system (J, r, IRLS weights) of the window + prior at X.
-function _linearize(cal::OnlineHandEyeCalibrator, X)
-    L = _has_prior(cal) ? _prior_sqrt(cal) : nothing
-    z = zeros(6)
-    r = _all_residuals(z, X, cal, L)
-    npix = length(r) - (L === nothing ? 0 : 6)
-    J = ForwardDiff.jacobian(δ -> _all_residuals(δ, X, cal, L), z)
-    return J, r, _irls_weights(r, npix, cal.huber_δ), npix, L
+_prior_chol(cal::OnlineHandEyeCalibrator) = cholesky(Symmetric(cal.H_prior + 1e-9I)).U
+
+# Marginalisation prior ½‖L log(X_prior⁻¹ X)‖² and its linearisation at X.
+function _prior_system(cal::OnlineHandEyeCalibrator, X::SMatrix{4, 4, Float64})
+    _has_prior(cal) || return zeros(SMatrix{6, 6, Float64, 36}), zeros(SVector{6, Float64}), 0.0
+    L = SMatrix{6, 6, Float64}(_prior_chol(cal))
+    r = L * se3_minus(X, cal.X_prior)
+    J = ForwardDiff.jacobian(δ -> L * se3_minus(X * exp_se3(δ), cal.X_prior), zeros(SVector{6, Float64}))
+    return J' * J, J' * r, dot(r, r) / 2
+end
+
+function _prior_cost(cal::OnlineHandEyeCalibrator, X::SMatrix{4, 4, Float64})
+    _has_prior(cal) || return 0.0
+    r = SMatrix{6, 6, Float64}(_prior_chol(cal)) * se3_minus(X, cal.X_prior)
+    return dot(r, r) / 2
 end
 
 function _lm_step!(cal::OnlineHandEyeCalibrator)
     X = exp_se3(cal.ξ)
-    J, r, w, npix, L = _linearize(cal, X)
-    npix == 0 && return cal
-    H = J' * (w .* J)
-    g = J' * (w .* r)
-    z = zeros(6)
-    cost0 = _robust_cost(r, npix, cal.huber_δ)
+    H, g, cost0, nobs = _pixel_system(cal, X, cal.frames)
+    nobs == 0 && return cal
+    Hp, gp, cp = _prior_system(cal, X)
+    H += Hp; g += gp; cost0 += cp
     for _ in 1:8                                   # LM: raise damping until the cost drops
-        Δ = -(H + cal.λ * Diagonal(diag(H) .+ 1e-9)) \ g
-        Xn = X * exp_se3(SVector{6}(Δ))
-        cost = _robust_cost(_all_residuals(z, Xn, cal, L), npix, cal.huber_δ)
+        Δ = -((H + cal.λ * Diagonal(diag(H) .+ 1e-9)) \ g)
+        Xn = X * exp_se3(Δ)
+        cost = _pixel_cost(cal, Xn, cal.frames) + _prior_cost(cal, Xn)
         if isfinite(cost) && cost <= cost0
             cal.ξ = log_se3(Xn)
             cal.λ = max(cal.λ / 3, 1e-7)
@@ -321,24 +336,19 @@ end
 # Fold a frame leaving the window into the Gaussian prior on X.
 function _marginalize!(cal::OnlineHandEyeCalibrator, f::CalibrationFrame)
     X = exp_se3(cal.ξ)
-    z = zeros(6)
-    r = _pixel_residuals(z, X, cal, (f,))
-    isempty(r) && return cal
-    J = ForwardDiff.jacobian(δ -> _pixel_residuals(δ, X, cal, (f,)), z)
-    w = _irls_weights(r, length(r), cal.huber_δ)
+    H, g, _, nobs = _pixel_system(cal, X, (f,))
+    nobs == 0 && return cal
     # New prior = argmin of (γ · old prior + this frame only), by one Gauss–Newton
     # step from the current estimate. Re-centring on the current estimate instead
     # would double-count the frames still in the window.
-    H = J' * (w .* J)
-    g = J' * (w .* r)
     if _has_prior(cal)
-        L = _prior_sqrt(cal)
-        H += cal.forgetting * Matrix(cal.H_prior)
+        L = SMatrix{6, 6, Float64}(_prior_chol(cal))
+        H += cal.forgetting * cal.H_prior
         g += cal.forgetting * (L' * (L * se3_minus(X, cal.X_prior)))
     end
-    Δ = -(Symmetric(H) + 1e-9I) \ g
-    cal.X_prior = X * exp_se3(SVector{6}(Δ))
-    cal.H_prior = SMatrix{6, 6}(Symmetric(H))
+    Δ = -((H + 1e-9I) \ g)
+    cal.X_prior = X * exp_se3(Δ)
+    cal.H_prior = (H + H') / 2
     return cal
 end
 
@@ -352,8 +362,9 @@ units of pixels).
 """
 function calibration_covariance(cal::OnlineHandEyeCalibrator; σ_px=1.0)
     isempty(cal.frames) && !_has_prior(cal) && return SMatrix{6, 6}(fill(Inf, 6, 6))
-    J, r, w, npix, L = _linearize(cal, exp_se3(cal.ξ))
-    return SMatrix{6, 6}(σ_px^2 * inv(Symmetric(J' * (w .* J))))
+    X = exp_se3(cal.ξ)
+    H = _pixel_system(cal, X, cal.frames)[1] + _prior_system(cal, X)[1]
+    return σ_px^2 * inv(Symmetric(H))
 end
 
 # ---------------------------------------------------------------------------

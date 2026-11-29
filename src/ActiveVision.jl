@@ -12,6 +12,7 @@ using LinearAlgebra
 using Printf
 using Random
 using Statistics: median, median!
+using TOML
 using StaticArrays
 using ChainRulesCore
 using ForwardDiff
@@ -30,6 +31,7 @@ include("calibration_full.jl")
 include("gaze_control.jl")
 include("gaze_advanced.jl")
 include("perception.jl")
+include("io.jl")
 include("simulation.jl")
 include("precompile.jl")
 
@@ -38,7 +40,7 @@ export hat3, vee3, hat_se3, exp_so3, log_so3, exp_se3, log_se3, inv_se3, left_ja
        homogeneous, rotation_part, translation_part, transform_point, retract, se3_minus,
        rotation_angle_error, translation_error, is_se3
 # kinematics
-export KinematicChain, forward_kinematics, fk_jacobian, num_dofs, JointLimits, within_limits,
+export KinematicChain, forward_kinematics, fk_jacobian, fk_spatial_jacobian!, num_dofs, JointLimits, within_limits,
        pan_tilt_head, serial_chain
 # preprocessing
 export HampelFilter, hampel!, EncoderFilter, filter_encoders!, KeypointFilter, filter_keypoints!,
@@ -60,6 +62,8 @@ export GazeController, gaze_error, gaze_loss, gaze_step, safe_command, safe_posi
        limit_penalty, image_center, ibvs_interaction_matrix, SphereOccluder, line_of_sight_clearance,
        TargetTracker, predict!, correct!, target_position, target_velocity, track_step, GazeMPC, mpc_step!,
        PTZController, ptz_step, apparent_size
+# persistence
+export save_calibration, load_calibration, write_camera_info, read_camera_info
 # perception
 export MotionKeypointFilter, predict_keypoint, triangulate, landmark_colors, detect_color_blobs
 # simulation

@@ -19,8 +19,29 @@ q^\star = q + t_d\,\dot q + \Delta q, \qquad
 | ``f_x, f_y, c_x, c_y`` | pinhole intrinsics | `estimate_intrinsics` |
 | ``k_1, k_2, p_1, p_2`` | radial–tangential distortion | `estimate_distortion` |
 
-The time offset enters to first order. For ``t_d`` of tens of milliseconds and
-fast head motion, the neglected ``\tfrac12 t_d^2 \ddot q`` term is about 0.1 px.
+Pass joint accelerations (`update!(cal, q, q̇, pixels; qddot=q̈)`) to model the
+time offset to second order, ``q^\star = q + t_d\dot q + \tfrac12 t_d^2\ddot q + \Delta q``.
+Without them, the neglected term is about 0.1 px for ``t_d`` of tens of
+milliseconds during fast head motion.
+
+## Linearisation
+
+Both calibrators use analytic Jacobians:
+
+* camera mount (right perturbation): ``\partial p/\partial\delta = [-I\;\; p^\wedge]``;
+* target: ``R_{cb}R_{bt}[I\;\; -P^\wedge]``;
+* joints: ``\partial p/\partial q_i = -R_{cb}(v_i + \omega_i\times P_b)``, using the
+  base-frame spatial Jacobian from [`fk_spatial_jacobian!`](@ref);
+* intrinsics and distortion: a static forward-mode derivative of the projection.
+
+Everything is assembled into preallocated buffers. The tests check each block
+against ForwardDiff.
+
+## Saving
+
+[`save_calibration`](@ref) / [`load_calibration`](@ref) store a full calibration
+as TOML. [`write_camera_info`](@ref) / [`read_camera_info`](@ref) use the ROS
+`camera_info` YAML format.
 
 ## Solvers
 

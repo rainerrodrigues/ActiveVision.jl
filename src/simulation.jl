@@ -263,14 +263,15 @@ in the target frame. Head motion:
   [`next_best_view`](@ref) among `ncandidates` random configurations and move
   there at `speed` rad/s.
 
-Encoders report `q_true - dq` at the image stamp (exposure time `- td`) and a
-finite-difference velocity. Returns `(; cal, errors, q_history)` with
+Encoders report `q_true - dq` at the image stamp (exposure time `- td`) with
+finite-difference velocity and, if `second_order`, acceleration. Returns `(; cal, errors, q_history)` with
 `errors[k]` the [`calibration_errors`](@ref) after frame k.
 """
 function simulate_rig_calibration(chain::KinematicChain, truth::RigTruth, landmarks::AbstractVector,
                                   cal::OnlineCalibrator; nframes::Integer=200, dt=1 / 30, strategy::Symbol=:scan,
                                   σ_px=0.5, encoder_σ=1e-4, speed=0.8, nbv_every::Integer=12,
                                   ncandidates::Integer=40, scan_amp=nothing, substeps::Integer=10,
+                                  second_order::Bool=true,
                                   rng::AbstractRNG=Random.default_rng())
     strategy in (:scan, :active) || throw(ArgumentError("strategy must be :scan or :active"))
     truth.td >= 0 || throw(ArgumentError("the simulation needs td ≥ 0"))
@@ -306,6 +307,7 @@ function simulate_rig_calibration(chain::KinematicChain, truth::RigTruth, landma
         stamp = t_k - truth.td
         q_enc = qinterp(stamp) .- dq .+ encoder_σ .* randn(rng, n)
         qdot = (qinterp(stamp + h) .- qinterp(stamp - h)) ./ (2h)
+        qddot = (qinterp(stamp + h) .- 2 .* qinterp(stamp) .+ qinterp(stamp - h)) ./ h^2
         T_bh = forward_kinematics(chain, q_exp)
         obs = map(eachindex(truth.cameras)) do c
             cm = truth.cameras[c]
@@ -315,7 +317,7 @@ function simulate_rig_calibration(chain::KinematicChain, truth::RigTruth, landma
                 is_visible(cm, p) ? project(cm, p) + σ_px * randn(rng, SVector{2, Float64}) : SVector(NaN, NaN)
             end
         end
-        update!(cal, q_enc, qdot, obs)
+        update!(cal, q_enc, qdot, obs; qddot=second_order ? qddot : nothing)
         push!(errors, calibration_errors(cal.state, truth))
     end
     return (; cal, errors, q_history=qs)

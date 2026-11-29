@@ -80,6 +80,33 @@ function _intr_update(θ::SVector{8}, δ::AbstractVector, r::UnitRange, intrinsi
     end
 end
 
+# One frame: encoder angles, velocities and accelerations at the image stamp,
+# per-camera observed pixels and 0/1 weights (visible and inlier).
+struct RigFrame
+    q::Vector{Float64}
+    qdot::Vector{Float64}
+    qddot::Vector{Float64}
+    obs::Vector{Vector{SVector{2, Float64}}}
+    weights::Vector{Vector{Float64}}
+end
+
+# Preallocated buffers for the analytic linearisation (one per calibrator).
+struct RigWorkspace
+    qstar::Vector{Float64}      # joint angles at exposure
+    dqdt::Vector{Float64}       # ∂q★/∂t_d
+    Jq::Matrix{Float64}         # 6 × n spatial Jacobian of the chain
+    J::Matrix{Float64}          # residual Jacobian (rows: 2 per observation)
+    Jw::Matrix{Float64}         # IRLS-weighted copy of J
+    r::Vector{Float64}
+    w::Vector{Float64}
+    Htot::Matrix{Float64}       # keyframe selection scratch
+    Htmp::Matrix{Float64}
+end
+function RigWorkspace(n::Integer, rows::Integer, D::Integer)
+    RigWorkspace(zeros(n), zeros(n), zeros(6, n), zeros(rows, D), zeros(rows, D), zeros(rows), zeros(rows),
+                 zeros(D, D), zeros(D, D))
+end
+
 """
     OnlineCalibrator(chain, cameras, landmarks; X0, kwargs...)
 
@@ -135,18 +162,13 @@ mutable struct OnlineCalibrator{C <: KinematicChain}
     λ::Float64
     outlier_k::Float64
     outlier_floor_px::Float64
-    frames::Vector{Any}                      # keyframes (RigFrame)
+    frames::Vector{RigFrame}                 # keyframes
     frame_info::Vector{Matrix{Float64}}      # cached JᵀWJ per keyframe
+    ws::RigWorkspace
     nupdates::Int
     last_cost::Float64
 end
 
-struct RigFrame
-    q::Vector{Float64}
-    qdot::Vector{Float64}
-    obs::Vector{Vector{SVector{2, Float64}}}
-    weights::Vector{Vector{Float64}}
-end
 
 function OnlineCalibrator(chain::KinematicChain, cameras, landmarks::AbstractVector;
                           X0=nothing, T_bt0=nothing, td0=0.0, dq0=nothing,
@@ -176,7 +198,8 @@ function OnlineCalibrator(chain::KinematicChain, cameras, landmarks::AbstractVec
                             X_prior === nothing ? nothing : (Float64(X_prior[1]), Float64(X_prior[2])),
                             target_prior === nothing ? nothing : (Float64(target_prior[1]), Float64(target_prior[2])),
                             Float64(σ_td), Float64(σ_dq), σθ, Float64(huber_δ), Int(max_keyframes), Int(steps),
-                            Float64(λ), Float64(outlier_k), Float64(outlier_floor_px), Any[], Matrix{Float64}[], 0, Inf)
+                            Float64(λ), Float64(outlier_k), Float64(outlier_floor_px), RigFrame[], Matrix{Float64}[],
+                            RigWorkspace(n, 2ncam * length(landmarks), layout.dim), 0, Inf)
 end
 
 Base.show(io::IO, cal::OnlineCalibrator) =
@@ -236,7 +259,7 @@ camera_models(cal::OnlineCalibrator) = [CameraModel(cal.state.θ[c], cal.cameras
 
 function _frame_residuals(δ::AbstractVector, cal::OnlineCalibrator, s::CalibrationState, f::RigFrame)
     g = _apply(cal, s, δ)
-    q = f.q .+ g.td .* f.qdot .+ g.dq
+    q = f.q .+ g.td .* f.qdot .+ (g.td^2 / 2) .* f.qddot .+ g.dq
     T_bh = forward_kinematics(cal.chain, q)
     Pb = [transform_point(g.T_bt, P) for P in cal.landmarks]
     T = promote_type(eltype(T_bh), eltype(g.X[1]), eltype(g.θ[1]), eltype(Pb[1]))
@@ -253,7 +276,9 @@ function _frame_residuals(δ::AbstractVector, cal::OnlineCalibrator, s::Calibrat
     return r
 end
 
-# Weak Gaussian priors on the regularised blocks (and optional SE(3) priors).
+# Weak Gaussian priors on the regularised blocks (and optional SE(3) priors), as
+# generic residuals. Reference implementation for the tests; the solver uses
+# the analytic `_prior_system!`.
 function _prior_residuals(δ::AbstractVector, cal::OnlineCalibrator, s::CalibrationState)
     g = _apply(cal, s, δ); L = cal.layout; nom = cal.nominal
     T = eltype(δ)
@@ -282,36 +307,215 @@ function _prior_residuals(δ::AbstractVector, cal::OnlineCalibrator, s::Calibrat
     return r
 end
 
-function _irls(r, δ)
-    w = similar(r, Float64)
-    for k in 1:2:length(r)
-        w[k] = w[k + 1] = huber_weight(hypot(r[k], r[k + 1]), δ)
-    end
-    return w
+# Projection and its Jacobians w.r.t. the camera-frame point (2×3) and the
+# intrinsic vector θ (2×8). Static forward-mode AD: no allocation.
+const _ProjJac = Tuple{SVector{2, Float64}, SMatrix{2, 3, Float64, 6}, SMatrix{2, 8, Float64, 16}}
+@inline function _project_jacobians(θ::SVector{8, Float64}, p::SVector{3, Float64})::_ProjJac
+    J = ForwardDiff.jacobian(y -> project_params(y[SVector(4, 5, 6, 7, 8, 9, 10, 11)], y[SVector(1, 2, 3)]), vcat(p, θ))
+    return project_params(θ, p), J[:, SVector(1, 2, 3)], J[:, SVector(4, 5, 6, 7, 8, 9, 10, 11)]
 end
 
-_huber_cost(r, δ) = sum(huber(r[k]^2 + r[k + 1]^2, δ) for k in 1:2:length(r); init=0.0)
+@inline _intr_columns(n::Int, intrinsics_first::Bool) = n == 8 ? (1:8) : intrinsics_first ? (1:4) : (5:8)
 
-# Total cost at state s (no linearisation).
-function _total_cost(cal::OnlineCalibrator, s::CalibrationState)
-    z = zeros(cal.layout.dim)
-    c = 0.0
-    for f in cal.frames
-        c += _huber_cost(_frame_residuals(z, cal, s, f), cal.huber_δ)
+# Joint angles at exposure, q★ = q + t_d q̇ + ½t_d² q̈ + Δq, and ∂q★/∂t_d, into the workspace.
+function _qstar!(ws::RigWorkspace, s::CalibrationState, f::RigFrame)
+    @inbounds for k in eachindex(ws.qstar)
+        ws.qstar[k] = f.q[k] + s.td * f.qdot[k] + s.td^2 / 2 * f.qddot[k] + s.dq[k]
+        ws.dqdt[k] = f.qdot[k] + s.td * f.qddot[k]
     end
-    c += sum(abs2, _prior_residuals(z, cal, s)) / 2
+    return ws.qstar
+end
+
+@inline function _setrows!(J::Matrix{Float64}, m::Int, cols::UnitRange{Int}, B::SMatrix{2})
+    @inbounds for (k, col) in enumerate(cols)
+        J[m + 1, col] = B[1, k]; J[m + 2, col] = B[2, k]
+    end
+end
+
+# Jacobian rows (m+1, m+2) of one observation; a function barrier with fully
+# concrete arguments so that every static array stays on the stack.
+function _observation_rows!(ws::RigWorkspace, L::ParameterLayout, m::Int, c::Int, icols::UnitRange{Int},
+                            Jp::SMatrix{2, 3, Float64, 6}, Jθ::SMatrix{2, 8, Float64, 16}, p::SVector{3, Float64},
+                            Pt::SVector{3, Float64}, Pb::SVector{3, Float64}, R_cb::SMatrix{3, 3, Float64, 9},
+                            R_bt::SMatrix{3, 3, Float64, 9})
+    J = ws.J
+    @inbounds for col in axes(J, 2)
+        J[m + 1, col] = 0.0; J[m + 2, col] = 0.0
+    end
+    _setrows!(J, m, L.X[c], Jp * _dp_dδ(p))
+    isempty(L.target) || _setrows!(J, m, L.target, Jp * R_cb * R_bt * hcat(SMatrix{3, 3}(1.0I), -hat3(Pt)))
+    if !isempty(L.td) || !isempty(L.dq)
+        JpR = -(Jp * R_cb)
+        a1 = 0.0; a2 = 0.0                          # ∂u/∂t_d accumulated over joints
+        @inbounds for k in eachindex(ws.dqdt)
+            v = SVector(ws.Jq[1, k], ws.Jq[2, k], ws.Jq[3, k])
+            ω = SVector(ws.Jq[4, k], ws.Jq[5, k], ws.Jq[6, k])
+            gk = JpR * (v + cross(ω, Pb))
+            a1 += gk[1] * ws.dqdt[k]; a2 += gk[2] * ws.dqdt[k]
+            if !isempty(L.dq)
+                J[m + 1, L.dq[k]] = gk[1]; J[m + 2, L.dq[k]] = gk[2]
+            end
+        end
+        if !isempty(L.td)
+            J[m + 1, L.td[1]] = a1; J[m + 2, L.td[1]] = a2
+        end
+    end
+    @inbounds for (k, col) in enumerate(L.intr[c])
+        j = icols[k]
+        J[m + 1, col] = Jθ[1, j]; J[m + 2, col] = Jθ[2, j]
+    end
+    return nothing
+end
+
+"""
+Analytic linearisation of one frame: residuals into `ws.r[1:m]`, IRLS weights
+into `ws.w`, and (with `jacobian=true`) the residual Jacobian w.r.t. the local
+perturbation of every parameter block into `ws.J[1:m, :]`. Returns `m`.
+
+Blocks (p = camera-frame point, Pb = base-frame landmark, R_cb = camera ← base):
+* mount X_c (right perturbation):  ∂p/∂δ = [-I  p^]
+* target T_bt (right perturbation): ∂p/∂δ = R_cb R_bt [I  -P^]
+* joints: ∂p/∂q★ᵢ = -R_cb (vᵢ + ωᵢ × Pb), with (vᵢ, ωᵢ) the base-frame spatial
+  Jacobian; chained through ∂q★/∂t_d = q̇ + t_d q̈ and ∂q★/∂Δq = I
+* intrinsics: ∂u/∂θ from the projection model
+"""
+function _frame_linearize!(ws::RigWorkspace, cal::OnlineCalibrator, s::CalibrationState, f::RigFrame;
+                           jacobian::Bool=true)
+    L = cal.layout
+    q★ = _qstar!(ws, s, f)
+    T_bh = jacobian ? fk_spatial_jacobian!(ws.Jq, cal.chain, q★) : forward_kinematics(cal.chain, q★)
+    R_bt = rotation_part(s.T_bt)
+    m = 0
+    @inbounds for c in 1:L.ncam
+        T_cb = inv_se3(T_bh * s.X[c])
+        R_cb = rotation_part(T_cb)
+        θ = s.θ[c]
+        icols = _intr_columns(length(L.intr[c]), cal.intrinsics_first)
+        wts = f.weights[c]; obs = f.obs[c]
+        for i in eachindex(cal.landmarks)
+            wts[i] > 0 || continue
+            Pt = cal.landmarks[i]
+            Pb = transform_point(s.T_bt, Pt)
+            p = transform_point(T_cb, Pb)
+            if jacobian
+                u, Jp, Jθ = _project_jacobians(θ, p)
+                _observation_rows!(ws, L, m, c, icols, Jp, Jθ, p, Pt, Pb, R_cb, R_bt)
+            else
+                u = project_params(θ, p)
+            end
+            e = u - obs[i]
+            ws.r[m + 1] = e[1]; ws.r[m + 2] = e[2]
+            wi = huber_weight(norm(e), cal.huber_δ)
+            ws.w[m + 1] = wi; ws.w[m + 2] = wi
+            m += 2
+        end
+    end
+    return m
+end
+
+function _frame_cost(cal::OnlineCalibrator, s::CalibrationState, f::RigFrame)
+    m = _frame_linearize!(cal.ws, cal, s, f; jacobian=false)
+    c = 0.0
+    @inbounds for k in 1:2:m
+        c += huber(cal.ws.r[k]^2 + cal.ws.r[k + 1]^2, cal.huber_δ)
+    end
     return c
 end
 
-# Information JᵀWJ, gradient JᵀWr and cost of one frame.
+# Add one frame's JᵀWJ (into Hf, overwritten) and JᵀWr (added to g); returns its cost.
+function _frame_system!(Hf::AbstractMatrix, g::AbstractVector, cal::OnlineCalibrator, s::CalibrationState, f::RigFrame)
+    ws = cal.ws
+    m = _frame_linearize!(ws, cal, s, f)
+    m == 0 && (fill!(Hf, 0.0); return 0.0)
+    J = view(ws.J, 1:m, :); Jw = view(ws.Jw, 1:m, :)
+    @inbounds for col in axes(J, 2), k in 1:m
+        Jw[k, col] = ws.w[k] * J[k, col]
+    end
+    mul!(Hf, transpose(Jw), J)
+    mul!(g, transpose(Jw), view(ws.r, 1:m), 1.0, 1.0)
+    c = 0.0
+    @inbounds for k in 1:2:m
+        c += huber(ws.r[k]^2 + ws.r[k + 1]^2, cal.huber_δ)
+    end
+    return c
+end
+
+"Information `JᵀWJ`, gradient `JᵀWr` and cost of one frame (fresh arrays)."
 function _frame_system(cal::OnlineCalibrator, s::CalibrationState, f::RigFrame)
     D = cal.layout.dim
-    z = zeros(D)
-    r = _frame_residuals(z, cal, s, f)
-    isempty(r) && return zeros(D, D), zeros(D), 0.0
-    J = ForwardDiff.jacobian(δ -> _frame_residuals(δ, cal, s, f), z)
-    w = _irls(r, cal.huber_δ)
-    return J' * (w .* J), J' * (w .* r), _huber_cost(r, cal.huber_δ)
+    Hf = zeros(D, D); g = zeros(D)
+    c = _frame_system!(Hf, g, cal, s, f)
+    return Hf, g, c
+end
+
+# ---- priors: analytic, block by block (td, Δq, θ are linear; SE(3) blocks
+# use a static 6×6 Jacobian of log(X_nom⁻¹ X exp(δ))) ----
+
+@inline function _se3_prior_block(X::SMatrix{4, 4, Float64, 16}, Xnom::SMatrix{4, 4, Float64, 16}, σρ, σφ)
+    sc = SVector(1 / σρ, 1 / σρ, 1 / σρ, 1 / σφ, 1 / σφ, 1 / σφ)
+    r = sc .* se3_minus(X, Xnom)
+    J = ForwardDiff.jacobian(δ -> sc .* se3_minus(X * exp_se3(δ), Xnom), zeros(SVector{6, Float64}))
+    return r, J
+end
+
+@inline function _addblock!(H, g, cols::UnitRange{Int}, r::SVector{6}, J::SMatrix{6, 6})
+    JtJ = J' * J; Jtr = J' * r
+    @inbounds for (a, ca) in enumerate(cols)
+        g[ca] += Jtr[a]
+        for (b, cb) in enumerate(cols)
+            H[ca, cb] += JtJ[a, b]
+        end
+    end
+end
+
+# Add the prior terms to H and g (either may be `nothing`); returns their cost.
+function _prior_system!(H, g, cal::OnlineCalibrator, s::CalibrationState)
+    L = cal.layout; nom = cal.nominal
+    cost = 0.0
+    if cal.X_prior !== nothing
+        for c in 1:L.ncam
+            r, J = _se3_prior_block(s.X[c], nom.X[c], cal.X_prior...)
+            cost += dot(r, r) / 2
+            H === nothing || _addblock!(H, g, L.X[c], r, J)
+        end
+    end
+    if !isempty(L.target) && cal.target_prior !== nothing
+        r, J = _se3_prior_block(s.T_bt, nom.T_bt, cal.target_prior...)
+        cost += dot(r, r) / 2
+        H === nothing || _addblock!(H, g, L.target, r, J)
+    end
+    isempty(L.td) || (cost += _scalar_prior!(H, g, L.td[1], s.td, nom.td, cal.σ_td))
+    for (k, col) in enumerate(L.dq)
+        cost += _scalar_prior!(H, g, col, s.dq[k], nom.dq[k], cal.σ_dq)
+    end
+    for c in 1:L.ncam
+        icols = _intr_columns(length(L.intr[c]), cal.intrinsics_first)
+        for (k, col) in enumerate(L.intr[c])
+            j = icols[k]
+            cost += _scalar_prior!(H, g, col, s.θ[c][j], nom.θ[c][j], cal.σ_θ[j])
+        end
+    end
+    return cost
+end
+
+# Gaussian prior (x - x0)/σ on one scalar parameter; returns its cost.
+@inline function _scalar_prior!(H, g, col::Int, x, x0, σ)
+    rr = (x - x0) / σ
+    if H !== nothing && isfinite(σ)
+        H[col, col] += 1 / σ^2; g[col] += rr / σ
+    end
+    return rr^2 / 2
+end
+
+_prior_cost(cal::OnlineCalibrator, s::CalibrationState) = _prior_system!(nothing, nothing, cal, s)
+
+# Total cost at state s (no linearisation).
+function _total_cost(cal::OnlineCalibrator, s::CalibrationState)
+    c = 0.0
+    for f in cal.frames
+        c += _frame_cost(cal, s, f)
+    end
+    return c + _prior_cost(cal, s)
 end
 
 # Normal equations of the pixel terms (frames) and the priors. With
@@ -319,20 +523,14 @@ end
 function _normal_equations(cal::OnlineCalibrator, s::CalibrationState; frames=cal.frames,
                            priors::Bool=true, cache::Bool=false)
     D = cal.layout.dim
-    z = zeros(D)
     H = zeros(D, D); g = zeros(D); cost = 0.0
+    Hf = cache ? nothing : zeros(D, D)
     for (k, f) in enumerate(frames)
-        Hf, gf, cf = _frame_system(cal, s, f)
-        H .+= Hf; g .+= gf; cost += cf
-        cache && (cal.frame_info[k] = Hf)
+        Hk = cache ? cal.frame_info[k] : Hf
+        cost += _frame_system!(Hk, g, cal, s, f)
+        H .+= Hk
     end
-    if priors
-        r = _prior_residuals(z, cal, s)
-        if !isempty(r)
-            J = ForwardDiff.jacobian(δ -> _prior_residuals(δ, cal, s), z)
-            H .+= J' * J; g .+= J' * r; cost += sum(abs2, r) / 2
-        end
-    end
+    priors && (cost += _prior_system!(H, g, cal, s))
     return H, g, cost
 end
 
@@ -361,26 +559,42 @@ _prior_information(cal::OnlineCalibrator) = _normal_equations(cal, cal.state; fr
 function _add_keyframe!(cal::OnlineCalibrator, f::RigFrame, Hf::Matrix{Float64})
     push!(cal.frames, f); push!(cal.frame_info, Hf)
     length(cal.frames) <= cal.max_keyframes && return true
-    Htot = Symmetric(sum(cal.frame_info) + _prior_information(cal) + 1e-9I)
-    ld = logdet(Htot)
-    loss = [ld - logdet(Symmetric(Matrix(Htot) - Hj)) for Hj in cal.frame_info]
-    k = argmin(loss)
-    deleteat!(cal.frames, k); deleteat!(cal.frame_info, k)
-    return k != length(loss)
+    ws = cal.ws
+    Htot = ws.Htot
+    copyto!(Htot, _prior_information(cal))
+    for Hj in cal.frame_info
+        Htot .+= Hj
+    end
+    for d in axes(Htot, 1)
+        Htot[d, d] += 1e-9
+    end
+    copyto!(ws.Htmp, Htot)
+    ld = logdet(cholesky!(Symmetric(ws.Htmp)))
+    # information lost by dropping each frame (Inf if the rest would be singular)
+    best = 0; best_loss = Inf
+    for (k, Hj) in enumerate(cal.frame_info)
+        @. ws.Htmp = Htot - Hj
+        F = cholesky!(Symmetric(ws.Htmp); check=false)
+        loss = issuccess(F) ? ld - logdet(F) : Inf
+        loss < best_loss && (best = k; best_loss = loss)
+    end
+    best == 0 && (best = length(cal.frames))
+    deleteat!(cal.frames, best); deleteat!(cal.frame_info, best)
+    return best != length(cal.frame_info) + 1
 end
 
 # ---------------------------------------------------------------------------
 # Frames
 
 """
-    predict_observations(cal, q, qdot=zero(q); state=cal.state) -> (pixels, visible)
+    predict_observations(cal, q, qdot=zero(q); qddot=zero(q), state=cal.state) -> (pixels, visible)
 
 Pixels each camera would see for encoder reading `q` (one vector per camera).
 """
 function predict_observations(cal::OnlineCalibrator, q::AbstractVector, qdot::AbstractVector=zero(q);
-                              state::CalibrationState=cal.state)
+                              qddot::AbstractVector=zero(q), state::CalibrationState=cal.state)
     s = state
-    T_bh = forward_kinematics(cal.chain, q .+ s.td .* qdot .+ s.dq)
+    T_bh = forward_kinematics(cal.chain, q .+ s.td .* qdot .+ (s.td^2 / 2) .* qddot .+ s.dq)
     us = Vector{Vector{SVector{2, Float64}}}(); vis = Vector{BitVector}()
     for c in 1:cal.layout.ncam
         Tcb = inv_se3(T_bh * s.X[c])
@@ -398,16 +612,18 @@ _as_camera_list(cal, obs) = (length(obs) == length(cal.landmarks) && eltype(obs)
 """
     update!(cal::OnlineCalibrator, q, qdot, observations; steps=cal.steps) -> cal
 
-Add one frame: encoder angles `q` and velocities `qdot` at the image
-timestamp, and per-camera pixel observations (for one camera a plain vector of
+Add one frame: encoder angles `q` and velocities `qdot` (and optionally
+accelerations `qddot`, which make the time-offset model second order) at the
+image timestamp, and per-camera pixel observations (for one camera a plain vector of
 pixels is accepted). Undetected landmarks are `NaN`.
 """
 function update!(cal::OnlineCalibrator, q::AbstractVector{<:Real}, qdot::AbstractVector{<:Real}, observations;
-                 steps::Integer=cal.steps)
-    (all(isfinite, q) && all(isfinite, qdot)) || return cal
+                 qddot::Union{Nothing, AbstractVector{<:Real}}=nothing, steps::Integer=cal.steps)
+    qdd = qddot === nothing ? zeros(length(q)) : collect(Float64, qddot)
+    (all(isfinite, q) && all(isfinite, qdot) && all(isfinite, qdd)) || return cal
     obs = _as_camera_list(cal, observations)
     length(obs) == cal.layout.ncam || throw(DimensionMismatch("expected observations for $(cal.layout.ncam) camera(s)"))
-    pred, _ = predict_observations(cal, q, qdot)
+    pred, _ = predict_observations(cal, q, qdot; qddot=qdd)
     O = Vector{Vector{SVector{2, Float64}}}(); W = Vector{Vector{Float64}}()
     nsupport = 0
     for c in 1:cal.layout.ncam
@@ -421,7 +637,7 @@ function update!(cal::OnlineCalibrator, q::AbstractVector{<:Real}, qdot::Abstrac
         push!(O, [all(isfinite, u) ? u : SVector(0.0, 0.0) for u in U]); push!(W, w)
     end
     nsupport >= 3 || return cal
-    f = RigFrame(collect(Float64, q), collect(Float64, qdot), O, W)
+    f = RigFrame(collect(Float64, q), collect(Float64, qdot), qdd, O, W)
     _add_keyframe!(cal, f, _frame_system(cal, cal.state, f)[1])
     for _ in 1:steps
         _lm_step!(cal)
@@ -533,11 +749,9 @@ which landmarks are visible.
 """
 function view_information(cal::OnlineCalibrator, q::AbstractVector; qdot::AbstractVector=zero(q), σ_px=1.0)
     pred, vis = predict_observations(cal, q, qdot)
-    f = RigFrame(collect(Float64, q), collect(Float64, qdot), pred, [Float64.(v) for v in vis])
-    z = zeros(cal.layout.dim)
-    r = _frame_residuals(z, cal, cal.state, f)
-    isempty(r) && return zeros(cal.layout.dim, cal.layout.dim)
-    J = ForwardDiff.jacobian(δ -> _frame_residuals(δ, cal, cal.state, f), z)
+    f = RigFrame(collect(Float64, q), collect(Float64, qdot), zeros(length(q)), pred, [Float64.(v) for v in vis])
+    m = _frame_linearize!(cal.ws, cal, cal.state, f)
+    J = view(cal.ws.J, 1:m, :)
     return (J' * J) ./ σ_px^2
 end
 

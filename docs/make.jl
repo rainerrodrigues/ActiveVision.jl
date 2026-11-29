@@ -18,7 +18,9 @@ makedocs(;
         "Gaze control" => "gaze.md",
         "Perception and data" => "perception.md",
         "Verification" => "verification.md",
-        "API" => "api.md",
+        "API" => [
+            "api/geometry.md", "api/calibration.md", "api/control.md", "api/perception.md", "api/simulation.md",
+        ],
     ],
     checkdocs=:exports,
 )

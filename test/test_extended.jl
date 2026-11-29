@@ -259,3 +259,121 @@ end
     d = detect_color_blobs(img, cols)
     @test d[3] ≈ [20.5, 10.5] && all(isnan, d[7]) && all(isnan, d[1])
 end
+
+@testset "Persistence, camera_info and URDF" begin
+    # rig calibration round trip
+    cam = CameraModel(505.0, 501.0, 322.0, 238.0; k1=-0.1, k2=0.02, p1=1e-3, p2=-5e-4, width=800, height=600)
+    rng = MersenneTwister(61)
+    Pt = board(rng)
+    cal = OnlineCalibrator(PT_HEAD, [cam, cam], Pt; X0=[X_TRUE, X_TRUE * homogeneous(I(3), SVector(0.1, 0, 0))],
+                           T_bt0=T_BT, td0=0.012, dq0=[0.01, -0.02], estimate_target=true)
+    path = tempname() * ".toml"
+    save_calibration(path, cal; camera_names=["left", "right"])
+    c = load_calibration(path)
+    @test c.state.X ≈ cal.state.X && c.state.T_bt ≈ cal.state.T_bt
+    @test c.state.td == 0.012 && c.state.dq == [0.01, -0.02]
+    @test c.state.θ == cal.state.θ
+    @test c.joint_names == ["pan", "tilt"] && c.camera_names == ["left", "right"]
+    @test c.cameras[1].width == 800 && c.cameras[1].height == 600
+    hec = OnlineHandEyeCalibrator(K, [SVector(2.0, 0.0, 0.5)]; ξ0=log_se3(X_TRUE))
+    save_calibration(path, hec)
+    @test load_calibration(path).state.X[1] ≈ X_TRUE
+    write(path, "format = \"something else\"\n")
+    @test_throws ArgumentError load_calibration(path)
+
+    # ROS camera_info round trip
+    yml = tempname() * ".yaml"
+    write_camera_info(yml, cam; camera_name="head_cam")
+    @test occursin("distortion_model: plumb_bob", read(yml, String))
+    cm2 = read_camera_info(yml)
+    @test cm2.θ ≈ cam.θ && cm2.width == 800 && cm2.height == 600
+    write(yml, "image_width: 640\n")
+    @test_throws ArgumentError read_camera_info(yml)
+
+    # URDF: the fixture is pan_tilt_head() with a CAD camera link at optical_mount()
+    urdf = joinpath(@__DIR__, "data", "pan_tilt.urdf")
+    to_cam = KinematicChain(urdf, "base_link", "camera_link")
+    to_head = KinematicChain(urdf, "base_link", "head")
+    for q in ([0.0, 0.0], [0.4, -0.3], [-1.2, 0.6])
+        @test forward_kinematics(to_head, q) ≈ forward_kinematics(PT_HEAD, q) atol = 1e-12
+        @test forward_kinematics(to_cam, q) ≈ forward_kinematics(PT_HEAD, q) * optical_mount() atol = 1e-12
+    end
+    # a frame of a merged (fixed-joint) link can serve as the tip directly
+    merged = KinematicChain(ActiveVision.parse_urdf(urdf), "world", "after_camera_mount")
+    @test forward_kinematics(merged, [0.4, -0.3]) ≈ forward_kinematics(to_cam, [0.4, -0.3]) atol = 1e-12
+    @test_throws ArgumentError KinematicChain(urdf, "base_link", "no_such_link")
+    lim = JointLimits(to_cam)
+    @test lim.lower ≈ [-2.0, -0.8] && lim.upper ≈ [2.0, 0.8] && lim.vmax ≈ [3.0, 3.0]
+    @test fk_jacobian(to_cam, [0.3, 0.2]) ≈ ActiveVision.fk_jacobian_forwarddiff(to_cam, [0.3, 0.2]) atol = 1e-12
+end
+
+@testset "Analytic Jacobians match AD" begin
+    rng = MersenneTwister(71)
+    Pt = board(rng)
+    cams = [CameraModel(505.0, 500.0, 322.0, 238.0; k1=-0.1, k2=0.02, p1=1e-3, p2=-5e-4), CameraModel(K)]
+    for (intr, dist) in ((true, true), (false, true), (true, false), (false, false))
+        cal = OnlineCalibrator(PT_HEAD, cams, Pt; X0=[X_TRUE, X_TRUE * homogeneous(I(3), SVector(0.1, 0, 0))], T_bt0=T_BT,
+                               td0=0.013, dq0=[0.01, -0.02], estimate_target=true, estimate_time_offset=true,
+                               estimate_joint_offsets=true, estimate_intrinsics=intr, estimate_distortion=dist)
+        q = [0.2, -0.1]; qd = [0.5, -0.3]; qdd = [1.0, 2.0]
+        obs, vis = predict_observations(cal, q, qd; qddot=qdd)
+        obs = [[o + 0.7 .* randn(rng, SVector{2, Float64}) for o in oc] for oc in obs]
+        f = ActiveVision.RigFrame(q, qd, qdd, obs, [Float64.(v) for v in vis])
+        z = zeros(cal.layout.dim)
+        Jad = ForwardDiff.jacobian(δ -> ActiveVision._frame_residuals(δ, cal, cal.state, f), z)
+        m = ActiveVision._frame_linearize!(cal.ws, cal, cal.state, f)
+        @test cal.ws.r[1:m] ≈ ActiveVision._frame_residuals(z, cal, cal.state, f) atol = 1e-10
+        @test cal.ws.J[1:m, :] ≈ Jad rtol = 1e-10 atol = 1e-9
+        # priors
+        s2 = ActiveVision._concrete(ActiveVision._apply(cal, cal.state, 0.05 .* randn(rng, cal.layout.dim)))
+        r = ActiveVision._prior_residuals(z, cal, s2)
+        Jp = ForwardDiff.jacobian(δ -> ActiveVision._prior_residuals(δ, cal, s2), z)
+        H = zeros(cal.layout.dim, cal.layout.dim); g = zeros(cal.layout.dim)
+        @test ActiveVision._prior_system!(H, g, cal, s2) ≈ sum(abs2, r) / 2
+        @test H ≈ Jp' * Jp atol = 1e-10
+        @test g ≈ Jp' * r atol = 1e-10
+    end
+    # spatial Jacobian of the chain against finite differences of FK
+    Js = zeros(6, 2)
+    q = [0.3, -0.4]
+    T = fk_spatial_jacobian!(Js, PT_HEAD, q)
+    @test T ≈ forward_kinematics(PT_HEAD, q)
+    for i in 1:2
+        e = zeros(2); e[i] = 1e-7
+        dT = (forward_kinematics(PT_HEAD, q + e) - forward_kinematics(PT_HEAD, q - e)) / 2e-7
+        @test dT ≈ hat_se3(SVector{6}(Js[:, i])) * T atol = 1e-7
+    end
+    # MPC: structured Jacobian == dense AD
+    ctrl = GazeController(PT_HEAD, X_TRUE, K; occluders=[SphereOccluder([1.2, 0.1, 0.6], 0.1)])
+    mpc = GazeMPC(ctrl; horizon=6); mpc.U .= 0.01 .* randn(rng, 2, 6)
+    Ps = [SVector(2.0, 0.3 + 0.01k, 0.8) for k in 1:6]; u★ = image_center(K); Δp = [0.002, -0.001]
+    r, J = ActiveVision._mpc_system(mpc, [0.1, -0.05], Ps, u★, Δp)
+    u = vec(copy(mpc.U))
+    @test r ≈ ActiveVision._mpc_residuals(u, mpc, [0.1, -0.05], Ps, u★, Δp)
+    @test J ≈ ForwardDiff.jacobian(x -> ActiveVision._mpc_residuals(x, mpc, [0.1, -0.05], Ps, u★, Δp), u) atol = 1e-12
+end
+
+@testset "Allocation and inference budgets" begin
+    # hot paths must stay (nearly) allocation-free and type-stable
+    q = [0.3, -0.2]
+    forward_kinematics(PT_HEAD, q)
+    @test (@allocated forward_kinematics(PT_HEAD, q)) <= 256
+    @inferred forward_kinematics(PT_HEAD, q)
+    Js = zeros(6, 2); fk_spatial_jacobian!(Js, PT_HEAD, q)
+    @test (@allocated fk_spatial_jacobian!(Js, PT_HEAD, q)) <= 512
+    @test (@allocated exp_se3(SVector(0.1, 0.2, 0.3, 0.4, 0.5, 0.6))) == 0
+    rng = MersenneTwister(81)
+    Pt = board(rng)
+    cal = OnlineCalibrator(PT_HEAD, CameraModel(K), Pt; X0=X_TRUE, T_bt0=T_BT, estimate_target=true,
+                           estimate_time_offset=true, estimate_intrinsics=true, estimate_distortion=true)
+    obs, vis = predict_observations(cal, q)
+    f = ActiveVision.RigFrame(q, [0.1, 0.0], [0.0, 0.0], obs, [Float64.(v) for v in vis])
+    ActiveVision._frame_linearize!(cal.ws, cal, cal.state, f)
+    @test (@allocated ActiveVision._frame_linearize!(cal.ws, cal, cal.state, f)) <= 1024
+    hec = OnlineHandEyeCalibrator(K, [transform_point(T_BT, P) for P in Pt]; ξ0=log_se3(X_TRUE))
+    u, _ = simulate_observations(forward_kinematics(PT_HEAD, q), X_TRUE, K, hec.landmarks; σ_px=0.0)
+    update!(hec, PT_HEAD, q, u)
+    X = handeye_transform(hec)
+    ActiveVision._pixel_system(hec, X, hec.frames)
+    @test (@allocated ActiveVision._pixel_system(hec, X, hec.frames)) == 0
+end
